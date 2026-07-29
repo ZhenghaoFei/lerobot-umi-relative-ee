@@ -485,6 +485,40 @@ def test_create_inference_engine_sync():
     assert isinstance(engine, SyncInferenceEngine)
 
 
+def test_rtc_relative_ee_tracks_consecutive_observations():
+    from lerobot.policies.rtc import RTCConfig
+    from lerobot.processor import RelativeEEActionsStep
+    from lerobot.rollout.inference.rtc import RTCInferenceEngine
+    from lerobot.utils.constants import OBS_STATE
+
+    state_names = [f"ee_{index}.pos" for index in range(7)]
+    preprocessor = MagicMock()
+    preprocessor.steps = [RelativeEEActionsStep()]
+    engine = RTCInferenceEngine(
+        policy=MagicMock(),
+        preprocessor=preprocessor,
+        postprocessor=MagicMock(),
+        robot_wrapper=MagicMock(action_features={}, robot_type="mock"),
+        rtc_config=RTCConfig(),
+        hw_features={OBS_STATE: {"dtype": "float32", "shape": (7,), "names": state_names}},
+        task="test",
+        fps=30.0,
+        device="cpu",
+    )
+    first = {name: float(index) for index, name in enumerate(state_names)}
+    second = {name: float(index + 1) for index, name in enumerate(state_names)}
+
+    engine.notify_observation(first)
+    first_pair = torch.from_numpy(engine._obs_holder["relative_ee_state_pair"])
+    engine.notify_observation(second)
+    second_pair = torch.from_numpy(engine._obs_holder["relative_ee_state_pair"])
+
+    first_state = torch.arange(7, dtype=torch.float32)
+    second_state = first_state + 1
+    torch.testing.assert_close(first_pair, torch.stack([first_state, first_state]))
+    torch.testing.assert_close(second_pair, torch.stack([first_state, second_state]))
+
+
 # ---------------------------------------------------------------------------
 # Pure functions
 # ---------------------------------------------------------------------------

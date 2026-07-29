@@ -40,6 +40,7 @@ from lerobot.policies import get_policy_class, make_pre_post_processors
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.processor import (
     PolicyProcessorPipeline,
+    RelativeEEActionsStep,
     RobotAction,
     RobotObservation,
     RobotProcessorPipeline,
@@ -551,18 +552,27 @@ def build_rollout_context(
         },
     )
 
-    relative_action_step = next(
-        (
-            step
-            for step in getattr(preprocessor, "steps", ())
-            if isinstance(step, RelativeActionsProcessorStep) and step.enabled
-        ),
-        None,
+    relative_ee_enabled = any(
+        isinstance(step, RelativeEEActionsStep) for step in getattr(preprocessor, "steps", ())
     )
-    if isinstance(cfg.inference, SyncInferenceConfig) and relative_action_step is not None:
+    relative_actions_enabled = any(
+        isinstance(step, RelativeActionsProcessorStep) and step.enabled
+        for step in getattr(preprocessor, "steps", ())
+    )
+    if (
+        isinstance(cfg.inference, SyncInferenceConfig)
+        and relative_ee_enabled
+        and policy_config.n_action_steps != 1
+    ):
         raise NotImplementedError(
-            "SyncInferenceEngine does not support policies with relative actions for now."
-            "Use --inference.type=rtc or remove relative action processor steps from the policy pipeline."
+            "SyncInferenceEngine requires n_action_steps=1 for relative EE policies so each action "
+            "is decoded in the same EE frame used to predict it. Use --inference.type=rtc for chunked "
+            "execution, or set --policy.n_action_steps=1."
+        )
+    if isinstance(cfg.inference, SyncInferenceConfig) and relative_actions_enabled:
+        raise NotImplementedError(
+            "SyncInferenceEngine does not support relative-action policies. "
+            "Use --inference.type=rtc or remove relative processor steps from the policy pipeline."
         )
 
     # --- 7. Inference strategy (needs policy + pre/post + hardware) --

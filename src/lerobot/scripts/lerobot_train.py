@@ -495,6 +495,8 @@ def train(cfg: TrainPipelineConfig):
     # --- processors (overrides built once, as one typed mapping) -------------------------------
     active_cfg = cfg.trainable_config
     processor_pretrained_path = active_cfg.pretrained_path
+    if getattr(active_cfg, "use_relative_ee", False) and not cfg.resume:
+        processor_pretrained_path = None
 
     processor_kwargs = ProcessorConfigKwargs()
     processor_dataset_stats = rename_stats(dataset.meta.stats, cfg.rename_map)

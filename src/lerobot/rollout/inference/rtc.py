@@ -30,17 +30,25 @@ import traceback
 from threading import Event, Lock, Thread
 from typing import Any
 
+import numpy as np
 import torch
 
 from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.policies.rtc import ActionQueue, LatencyTracker, reanchor_relative_rtc_prefix
+from lerobot.policies.rtc import (
+    ActionQueue,
+    LatencyTracker,
+    reanchor_relative_ee_rtc_prefix,
+    reanchor_relative_rtc_prefix,
+)
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.processor import (
     NormalizerProcessorStep,
     PolicyProcessorPipeline,
     RelativeActionsProcessorStep,
+    RelativeEEActionsStep,
 )
+from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.feature_utils import build_dataset_frame
 
 from ..robot_wrapper import ThreadSafeRobot
@@ -236,6 +244,10 @@ class RTCInferenceEngine(InferenceEngine):
             (s for s in preprocessor.steps if isinstance(s, RelativeActionsProcessorStep) and s.enabled),
             None,
         )
+        self._relative_ee_step = next(
+            (s for s in preprocessor.steps if isinstance(s, RelativeEEActionsStep)),
+            None,
+        )
         self._normalizer_step = next(
             (s for s in preprocessor.steps if isinstance(s, NormalizerProcessorStep)),
             None,
@@ -250,6 +262,14 @@ class RTCInferenceEngine(InferenceEngine):
                         k for k in robot_wrapper.action_features if k.endswith(".pos")
                     ]
             logger.info("Relative actions enabled: RTC prefix will be re-anchored")
+        if self._relative_ee_step is not None:
+            if rtc_config.mode == "trained":
+                raise ValueError(
+                    "Relative EE policies are only compatible with the guided RTC mode: their training "
+                    "never samples delayed prefixes, so --inference.rtc.mode=trained has no trained "
+                    "capacity to draw on. Use --inference.rtc.mode=guided (the default)."
+                )
+            logger.info("Relative EE enabled: RTC prefix will be re-anchored in SE(3)")
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -333,6 +353,8 @@ class RTCInferenceEngine(InferenceEngine):
             # Clear and bump in one critical section, mirroring _rtc_loop's epoch
             # check-and-merge, so a reset cannot leak a pre-reset chunk into the fresh
             # queue.  Lock order is _obs_lock -> queue.lock on both sides.
+            self._obs_holder.pop("relative_ee_current_state", None)
+            self._obs_holder.pop("relative_ee_state_pair", None)
             if self._action_queue is not None:
                 self._action_queue.clear()
             self._obs_holder["obs"] = None
@@ -363,8 +385,22 @@ class RTCInferenceEngine(InferenceEngine):
 
     def notify_observation(self, obs: dict) -> None:
         """Publish the latest observation for the RTC thread to consume."""
+        current_state = None
+        # Training derives the two-pose state from consecutive frames, so retain
+        # that cadence even when RTC only runs inference after several observations.
+        if self._relative_ee_step is not None:
+            observation_frame = build_dataset_frame(self._hw_features, obs, prefix="observation")
+            current_state = observation_frame.get(OBS_STATE)
+            if current_state is None or current_state.shape != (7,):
+                shape = None if current_state is None else current_state.shape
+                raise ValueError(f"Relative EE rollout requires observation.state shape (7,), got {shape}")
+
         with self._obs_lock:
             self._obs_holder["obs"] = obs
+            if current_state is not None:
+                previous_state = self._obs_holder.get("relative_ee_current_state", current_state)
+                self._obs_holder["relative_ee_state_pair"] = np.stack([previous_state, current_state])
+                self._obs_holder["relative_ee_current_state"] = current_state.copy()
 
     # ------------------------------------------------------------------
     # Text queries
@@ -420,6 +456,7 @@ class RTCInferenceEngine(InferenceEngine):
                 with self._obs_lock:
                     obs = self._obs_holder.get("obs")
                     epoch_before = self._reset_epoch
+                    relative_ee_state_pair = self._obs_holder.get("relative_ee_state_pair")
                 if queue is None or obs is None:
                     time.sleep(_RTC_IDLE_SLEEP_S)
                     continue
@@ -432,18 +469,20 @@ class RTCInferenceEngine(InferenceEngine):
                 if self._service_query(obs):
                     # The generation took seconds, so the snapshot above is stale: re-read
                     # the observation, and the epoch so the discard guard below also covers
-                    # a reset that landed during the query.
+                    # a reset that landed during the query.  The relative-EE state pair must
+                    # be re-read too: the query's own preprocess refreshed the anchoring
+                    # state, and this loop's chunk must not decode against the stale pair.
                     with self._obs_lock:
                         obs = self._obs_holder.get("obs")
                         epoch_before = self._reset_epoch
+                        relative_ee_state_pair = self._obs_holder.get("relative_ee_state_pair")
                     if obs is None:  # a reset mid-query dropped the observation
                         continue
 
                 if queue.qsize() <= self._rtc_queue_threshold:
                     try:
                         current_time = time.perf_counter()
-                        idx_before = queue.get_action_index()
-                        prev_actions = queue.get_left_over()
+                        idx_before, prev_actions, prev_abs = queue.get_left_over_snapshot()
                         has_previous_actions = prev_actions is not None and prev_actions.numel() > 0
 
                         policy_config = getattr(self._policy, "config", None)
@@ -473,6 +512,8 @@ class RTCInferenceEngine(InferenceEngine):
                             logger.info("Task changed to '%s' — applied from the next merged chunk", task)
 
                         obs_batch = build_dataset_frame(self._hw_features, obs, prefix="observation")
+                        if relative_ee_state_pair is not None:
+                            obs_batch[OBS_STATE] = relative_ee_state_pair.copy()
                         obs_batch = prepare_observation_for_inference(
                             obs_batch, policy_device, task, self._robot.robot_type
                         )
@@ -480,13 +521,26 @@ class RTCInferenceEngine(InferenceEngine):
 
                         preprocessed = self._preprocessor(obs_batch)
 
-                        if prev_actions is not None and self._relative_step is not None:
-                            # Rebase against the raw cached state so the leftover tail stays in
-                            # the training-time coordinate frame.
-                            raw_state = self._relative_step.get_cached_state()
-                            if raw_state is not None:
-                                prev_abs = queue.get_processed_left_over()
-                                if prev_abs is not None and prev_abs.numel() > 0:
+                        if prev_actions is not None and self._rtc_config.enabled:
+                            if self._relative_ee_step is not None:
+                                raw_state = self._relative_ee_step.get_cached_state()
+                                if raw_state is None:
+                                    raise RuntimeError(
+                                        "Relative EE RTC re-anchoring requires a cached current EE state"
+                                    )
+                                if prev_abs is None or prev_abs.numel() == 0:
+                                    raise RuntimeError(
+                                        "Relative EE RTC re-anchoring requires absolute leftovers"
+                                    )
+                                prev_actions = reanchor_relative_ee_rtc_prefix(
+                                    prev_actions_absolute=prev_abs,
+                                    current_state=raw_state,
+                                    normalizer_step=self._normalizer_step,
+                                    policy_device=policy_device,
+                                )
+                            elif self._relative_step is not None:
+                                raw_state = self._relative_step.get_cached_state()
+                                if raw_state is not None and prev_abs is not None and prev_abs.numel() > 0:
                                     prev_actions = reanchor_relative_rtc_prefix(
                                         prev_actions_absolute=prev_abs,
                                         current_state=raw_state,
