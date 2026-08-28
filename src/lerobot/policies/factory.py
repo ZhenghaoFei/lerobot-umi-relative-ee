@@ -343,10 +343,8 @@ def make_policy(
         action_feature = features.get(ACTION)
         if action_feature is None or action_feature.shape != (7,):
             raise ValueError("Relative EE policies require an action feature with shape (7,).")
-        if OBS_STATE not in features:
-            raise ValueError(
-                "Relative EE policies require an `observation.state` feature (after rename_map resolution)."
-            )
+        # UMI-style datasets may have no observation.state at all — the 20-D
+        # two-pose state is derived from consecutive actions, so insert it here.
         features = {
             **features,
             ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(10,)),
