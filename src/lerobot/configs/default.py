@@ -225,6 +225,16 @@ class PeftConfig:
     # Common values are r (alpha == rank) or 2*r.
     lora_alpha: int | None = None
 
+    # Per-module regex overrides for the LoRA rank, passed through to PEFT's
+    # ``LoraConfig(rank_pattern=...)``. Keys are regexes matched against module
+    # names; matched modules take precedence over the global ``r``.
+    rank_pattern: dict[str, int] | None = None
+
+    # Per-module regex overrides for the LoRA alpha, passed through to PEFT's
+    # ``LoraConfig(alpha_pattern=...)``. Keys are regexes matched against module
+    # names; matched modules take precedence over the global ``lora_alpha``.
+    alpha_pattern: dict[str, int] | None = None
+
 
 @dataclass
 class JobConfig:

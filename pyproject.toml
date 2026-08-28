@@ -414,6 +414,9 @@ ignore = [
 "__init__.py" = ["F401", "F403", "E402", "D104"]
 # E402: conditional-import guards (TYPE_CHECKING / is_package_available) must precede the imports they protect
 "src/lerobot/scripts/convert_dataset_v21_to_v30.py" = ["E402"]
+# Ported UMI deployment scripts keep their SE(3) notation (T_a_b transforms) and
+# defensive cleanup patterns from the reference implementation.
+"examples/umi_relative_ee/*.py" = ["N806", "N803", "B007", "N818", "SIM105"]
 
 # D (pydocstyle) is enabled globally, but only holds for code that has been converted to the docstring
 # standard in docs/source/writing_docstrings.mdx. Every module below is still on the old style; each entry
