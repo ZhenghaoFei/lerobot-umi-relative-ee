@@ -122,3 +122,99 @@ def test_relative_ee_stats_do_not_cross_episode_boundaries():
     np.testing.assert_allclose(stats[OBS_STATE]["mean"][0], -0.5, atol=1e-6)
     assert stats[ACTION]["mean"].shape == (10,)
     assert stats[OBS_STATE]["mean"].shape == (20,)
+
+
+def test_state_window_w3_derive_and_state():
+    """W=3 derive keeps three leading poses as state and shifts by W-1 actions."""
+    actions = torch.stack(
+        [
+            _pose([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0),
+            _pose([0.1, 0.0, 0.0], [0.0, 0.0, 0.0], 0.2),
+            _pose([0.2, 0.0, 0.0], [0.0, 0.0, 0.0], 0.4),
+            _pose([0.3, 0.0, 0.0], [0.0, 0.0, 0.0], 0.6),
+        ]
+    ).unsqueeze(0)
+    derive = RelativeEEDeriveStateStep(window=3)
+    transition = derive(dict(batch_to_transition({ACTION: actions.clone()})))
+    state_window_poses = transition[TransitionKey.OBSERVATION][OBS_STATE]
+    torch.testing.assert_close(state_window_poses, actions[:, :3, :])
+    # Action chunk starts at the current pose (index W-1 = 2).
+    torch.testing.assert_close(transition[TransitionKey.ACTION], actions[:, 2:, :])
+
+    state_step = RelativeEEStateStep(window=3)
+    result = state_step(dict(batch_to_transition({OBS_STATE: state_window_poses})))
+    state = result[TransitionKey.OBSERVATION][OBS_STATE]
+    assert state.shape == (1, 30)
+    # Poses are relative to the LAST window pose (x=0.2, which is also the chunk's
+    # base target): expected deltas [-0.2, -0.1, 0.0].
+    torch.testing.assert_close(state[0, 0], torch.tensor(-0.2), rtol=0, atol=1e-6)
+    torch.testing.assert_close(state[0, 10], torch.tensor(-0.1), rtol=0, atol=1e-6)
+    torch.testing.assert_close(state[0, 20], torch.tensor(0.0), rtol=0, atol=1e-6)
+
+
+def test_relative_ee_state_w2_default_is_unchanged():
+    """Default window=2 must keep the historical 20-D two-pose behavior."""
+    poses = torch.stack(
+        [_pose([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0), _pose([0.2, 0.0, 0.0], [0.0, 0.0, 0.0], 0.5)]
+    ).unsqueeze(0)
+    result = RelativeEEStateStep()(dict(batch_to_transition({OBS_STATE: poses})))
+    state = result[TransitionKey.OBSERVATION][OBS_STATE]
+    assert state.shape == (1, 20)
+    torch.testing.assert_close(state[0, 0], torch.tensor(-0.2), rtol=0, atol=1e-6)
+    # Second pose relative to itself: zero translation, identity rot6d
+    # (row-based: [1,0,0, 0,1,0]), gripper passed through.
+    expected_identity = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5])
+    torch.testing.assert_close(state[0, 10:], expected_identity, rtol=0, atol=1e-6)
+
+
+def test_v5_0_umi_alias_steps_deserialize_checkpoint_configs():
+    """v5.0 checkpoints serialize steps under umi_* names with extra config fields."""
+    from lerobot.processor import (
+        AbsoluteEEActionsStep,
+        RelativeEEActionsStep,
+        RelativeEEDeriveStateStep,
+        RelativeEEStateStep,
+        UmiAbsoluteActionsStep,
+        UmiDeriveStateFromActionStep,
+        UmiRelativeActionsStep,
+        UmiRelativeStateStep,
+    )
+
+    for alias, native, config in [
+        (UmiDeriveStateFromActionStep, RelativeEEDeriveStateStep, {"enabled": True, "window": 5}),
+        (UmiRelativeActionsStep, RelativeEEActionsStep, {"enabled": True, "cache_key": "umi_x"}),
+        (UmiRelativeStateStep, RelativeEEStateStep, {"enabled": True, "window": 5}),
+        (
+            UmiAbsoluteActionsStep,
+            AbsoluteEEActionsStep,
+            {"enabled": True, "cache_key": "umi_x", "single_action_reference_steps": True},
+        ),
+    ]:
+        step = alias(**config)
+        assert isinstance(step, native)
+    assert UmiRelativeStateStep(window=5).window == 5
+
+
+def test_identity_rot6d_stats_force_noop_normalization():
+    actions = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2],
+            [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4],
+            [11.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6],
+        ],
+        dtype=np.float32,
+    )
+    stats = compute_relative_ee_stats(
+        {ACTION: actions, "episode_index": np.array([0, 0, 1, 1])},
+        chunk_size=2,
+        state_window=3,
+        identity_rot6d=True,
+    )
+    # State is 10*W = 30-D; every pose's rot6d block [10i+3, 10i+9) carries identity stats.
+    assert stats[OBS_STATE]["mean"].shape == (30,)
+    for i in range(3):
+        np.testing.assert_allclose(stats[OBS_STATE]["min"][10 * i + 3 : 10 * i + 9], -1.0)
+        np.testing.assert_allclose(stats[OBS_STATE]["max"][10 * i + 3 : 10 * i + 9], 1.0)
+    np.testing.assert_allclose(stats[ACTION]["min"][3:9], -1.0)
+    np.testing.assert_allclose(stats[ACTION]["max"][3:9], 1.0)

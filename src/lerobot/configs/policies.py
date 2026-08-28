@@ -13,6 +13,7 @@
 # limitations under the License.
 import abc
 import builtins
+import dataclasses
 import json
 import os
 import tempfile
@@ -35,6 +36,14 @@ from .types import FeatureType, PolicyFeature
 
 T = TypeVar("T", bound="PreTrainedConfig")
 logger = getLogger(__name__)
+
+# Renamed config fields from the research fork `lerobot-fei-v5.0-umi-unified`, mapped
+# onto their native equivalents so those checkpoints load here.
+_CONFIG_FIELD_ALIASES: dict[str, str] = {
+    "use_umi_relative_ee": "use_relative_ee",
+    "umi_state_window": "state_window",
+    "umi_rot6d_identity_norm": "rot6d_identity_norm",
+}
 
 
 @dataclass
@@ -226,6 +235,26 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):  # type: igno
                 f"Policy type '{policy_type}' (from {CONFIG_NAME} of {model_id}) is not registered. "
                 f"Available policy types: {cls.get_known_choices()}"
             ) from e
+
+        # Checkpoints saved by research forks may carry renamed or extra config fields.
+        # Rename the known aliases, then drop anything the target class does not
+        # define (with a warning) so those checkpoints still load for inference.
+        for legacy_name, native_name in _CONFIG_FIELD_ALIASES.items():
+            if legacy_name in config:
+                config[native_name] = config.pop(legacy_name)
+        known_fields = {f.name for f in dataclasses.fields(config_cls)}
+        unknown_fields = sorted(set(config) - known_fields)
+        if unknown_fields:
+            logger.warning(
+                "Ignoring %d config field(s) not recognized by %s: %s. The checkpoint may have "
+                "been trained by a fork with extra features; verify behavior if any of these "
+                "change the model architecture.",
+                len(unknown_fields),
+                config_cls.__name__,
+                ", ".join(unknown_fields),
+            )
+            for field_name in unknown_fields:
+                config.pop(field_name)
 
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
             json.dump(config, f)

@@ -87,6 +87,12 @@ class ACTConfig(PreTrainedConfig):
 
     # Train on fixed-reference relative end-effector action chunks.
     use_relative_ee: bool = False
+    # Pose count W of the derived state window (current pose LAST, flattened
+    # 10*W). W=2 is the historical two-pose 20D state.
+    state_window: int = 2
+    # Force identity normalization stats on the six rot6d dims of every pose so
+    # normalization leaves rotation unchanged (canonical-UMI style).
+    rot6d_identity_norm: bool = False
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {
@@ -137,6 +143,10 @@ class ACTConfig(PreTrainedConfig):
         if self.use_relative_ee:
             if self.temporal_ensemble_coeff is not None:
                 raise ValueError("Relative EE mode does not support temporal ensembling")
+            if self.state_window < 2:
+                raise ValueError(
+                    f"state_window must be >= 2 (current pose always included), got {self.state_window}"
+                )
             self.normalization_mapping["STATE"] = NormalizationMode.MIN_MAX
             self.normalization_mapping["ACTION"] = NormalizationMode.MIN_MAX
 
@@ -179,7 +189,7 @@ class ACTConfig(PreTrainedConfig):
     @property
     def action_delta_indices(self) -> list:
         if self.use_relative_ee:
-            return [-1, *range(self.chunk_size)]
+            return [*range(1 - self.state_window, 0), *range(self.chunk_size)]
         return list(range(self.chunk_size))
 
     @property

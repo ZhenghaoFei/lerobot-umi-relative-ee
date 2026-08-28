@@ -343,12 +343,13 @@ def make_policy(
         action_feature = features.get(ACTION)
         if action_feature is None or action_feature.shape != (7,):
             raise ValueError("Relative EE policies require an action feature with shape (7,).")
-        # UMI-style datasets may have no observation.state at all — the 20-D
-        # two-pose state is derived from consecutive actions, so insert it here.
+        # UMI-style datasets may have no observation.state at all — the 10*W
+        # W-pose state is derived from consecutive actions, so insert it here.
+        state_window = int(getattr(cfg, "state_window", 2))
         features = {
             **features,
             ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(10,)),
-            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(20,)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(10 * state_window,)),
         }
 
     cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}

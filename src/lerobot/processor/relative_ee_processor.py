@@ -194,9 +194,16 @@ def to_absolute_ee_actions(actions: Tensor, state: Tensor) -> Tensor:
 
 
 def to_relative_ee_state(state: Tensor) -> Tensor:
-    """Convert ``[previous, current]`` absolute poses to a flattened 20D state."""
-    if state.ndim != 3 or state.shape[-2:] != (2, 7):
-        raise ValueError(f"Relative EE state must have shape [batch, 2, 7], got {tuple(state.shape)}")
+    """Convert a W-pose 7D window (current pose LAST) to a flattened 10*W state.
+
+    W=2 is the historical ``[previous, current]`` -> 20D case; larger windows
+    are produced by ``RelativeEEDeriveStateStep(window=W)``.
+    """
+    if state.ndim != 3 or state.shape[-1] != 7 or state.shape[-2] < 2:
+        raise ValueError(
+            f"Relative EE state must have shape [batch, W>=2, 7] (current pose last), "
+            f"got {tuple(state.shape)}"
+        )
     current = state[:, -1:].expand_as(state)
     return absolute_ee_to_relative(current, state).flatten(start_dim=-2)
 
@@ -204,25 +211,41 @@ def to_relative_ee_state(state: Tensor) -> Tensor:
 @ProcessorStepRegistry.register("relative_ee_derive_state")
 @dataclass
 class RelativeEEDeriveStateStep(ProcessorStep):
-    """Derive ``[previous, current]`` state from the leading two actions."""
+    """Build state from ``action[t-W+1:t+1]`` and drop the leading W-1 actions.
+
+    ``window`` W is the total pose count (current pose LAST). W=2 keeps the
+    historical ``[previous, current]`` behavior bit-identical.
+    """
+
+    enabled: bool = True
+    window: int = 2
+
+    def __post_init__(self) -> None:
+        if self.window < 2:
+            raise ValueError(f"window must be >= 2 (current pose always included), got {self.window}")
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
+        if not self.enabled:
+            return transition
         action = transition.get(TransitionKey.ACTION)
         if action is None or action.ndim < 3:
             return transition
-        if action.shape[-2] < 2:
-            raise ValueError("Relative EE training requires at least two queried action poses")
+        if action.shape[-2] < self.window:
+            raise ValueError(
+                f"Relative EE training requires at least window={self.window} queried action poses, "
+                f"got {action.shape[-2]}"
+            )
         result = transition.copy()
         observation = dict(result.get(TransitionKey.OBSERVATION) or {})
-        observation[OBS_STATE] = action[..., :2, :]
+        observation[OBS_STATE] = action[..., : self.window, :]
         result[TransitionKey.OBSERVATION] = observation
-        result[TransitionKey.ACTION] = action[..., 1:, :]
+        result[TransitionKey.ACTION] = action[..., self.window - 1 :, :]
 
         complementary = dict(result.get(TransitionKey.COMPLEMENTARY_DATA, {}))
         for container in (result, complementary):
             padding = container.get("action_is_pad")
             if isinstance(padding, Tensor) and padding.ndim >= 2:
-                container["action_is_pad"] = padding[..., 1:]
+                container["action_is_pad"] = padding[..., self.window - 1 :]
         if complementary:
             result[TransitionKey.COMPLEMENTARY_DATA] = complementary
         return result
@@ -236,9 +259,16 @@ class RelativeEEDeriveStateStep(ProcessorStep):
 class RelativeEEActionsStep(ProcessorStep):
     """Convert absolute action chunks to fixed-base relative EE chunks."""
 
+    enabled: bool = True
+    # Accepted for v5.0 checkpoint deserialization; live references are re-wired
+    # by ``_reconnect_relative_absolute_steps`` after loading.
+    cache_key: str | None = None
+
     _last_state: Tensor | None = field(default=None, init=False, repr=False)
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
+        if not self.enabled:
+            return transition
         observation = transition.get(TransitionKey.OBSERVATION, {})
         raw_state = observation.get(OBS_STATE) if observation else None
         state = raw_state[..., -1, :] if raw_state is not None and raw_state.ndim >= 3 else raw_state
@@ -271,31 +301,53 @@ class RelativeEEActionsStep(ProcessorStep):
 @ProcessorStepRegistry.register("relative_ee_state")
 @dataclass
 class RelativeEEStateStep(ProcessorStep):
-    """Convert raw EE observations to a two-pose, current-relative state."""
+    """Convert raw EE observations to a W-pose, current-relative 10*W state.
 
-    _previous_state: Tensor | None = field(default=None, init=False, repr=False)
+    Training/offline path: the dataset or derive step supplies ``[B, W, 7]``
+    (current pose LAST). Live path (``[B, 7]`` single poses): the step buffers
+    the last W-1 poses and builds the window itself (first calls repeat the
+    current pose to fill the history).
+    """
+
+    enabled: bool = True
+    window: int = 2
+
+    _state_history: tuple[Tensor, ...] | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.window < 2:
+            raise ValueError(f"window must be >= 2 (current pose always included), got {self.window}")
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
+        if not self.enabled:
+            return transition
         observation = transition.get(TransitionKey.OBSERVATION, {})
         state = observation.get(OBS_STATE) if observation else None
         if state is None:
             return transition
         if state.ndim == 2:
-            previous = state if self._previous_state is None else self._previous_state.to(state)
-            state_pair = torch.stack([previous, state], dim=1)
-            self._previous_state = state.detach().clone()
-        elif state.ndim == 3 and state.shape[1] == 2:
-            state_pair = state
+            history = (
+                (state,) * (self.window - 1)
+                if self._state_history is None
+                else self._state_history[-(self.window - 1) :]
+            )
+            state_window = torch.stack([*history, state], dim=1)
+            past = self._state_history + (state.detach().clone(),) if self._state_history else (state,)
+            self._state_history = past[-(self.window - 1) :]
+        elif state.ndim == 3 and state.shape[1] == self.window:
+            state_window = state
         else:
-            raise ValueError(f"Relative EE state must be [B, 7] or [B, 2, 7], got {tuple(state.shape)}")
+            raise ValueError(
+                f"Relative EE state must be [B, 7] or [B, window={self.window}, 7], got {tuple(state.shape)}"
+            )
         result = transition.copy()
         result_observation = dict(observation)
-        result_observation[OBS_STATE] = to_relative_ee_state(state_pair)
+        result_observation[OBS_STATE] = to_relative_ee_state(state_window)
         result[TransitionKey.OBSERVATION] = result_observation
         return result
 
     def reset(self) -> None:
-        self._previous_state = None
+        self._state_history = None
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -304,7 +356,7 @@ class RelativeEEStateStep(ProcessorStep):
         observation_features = result.get(PipelineFeatureType.OBSERVATION, {})
         if OBS_STATE in observation_features:
             feature = observation_features[OBS_STATE]
-            observation_features[OBS_STATE] = PolicyFeature(type=feature.type, shape=(20,))
+            observation_features[OBS_STATE] = PolicyFeature(type=feature.type, shape=(10 * self.window,))
         return result
 
 
@@ -312,6 +364,14 @@ class RelativeEEStateStep(ProcessorStep):
 @dataclass
 class AbsoluteEEActionsStep(ProcessorStep):
     """Convert model-relative actions back to absolute EE targets."""
+
+    enabled: bool = True
+    # v5.0-checkpoint compatibility: the serialized config carries a cache-based
+    # step link and a per-step-anchoring flag. Live references are re-wired after
+    # loading and the whole chunk is always decoded against the single chunk-start
+    # anchor, so both are accepted and unused here.
+    cache_key: str | None = None
+    single_action_reference_steps: bool | None = None
 
     relative_step: RelativeEEActionsStep | None = field(default=None, repr=False)
 
@@ -340,3 +400,37 @@ class AbsoluteEEActionsStep(ProcessorStep):
             feature = action_features[ACTION]
             action_features[ACTION] = PolicyFeature(type=feature.type, shape=(7,))
         return result
+
+
+# --------------------------------------------------------------------------------------
+# v5.0 checkpoint compatibility aliases.
+#
+# Checkpoints trained by the research fork `lerobot-fei-v5.0-umi-unified` serialize
+# their pipelines under `umi_*` registry names. The subclasses below deserialize those
+# checkpoints onto the identical native math (7D absolute <-> 10D rot6d-relative,
+# W-pose 10*W state, chunk anchored at the current pose).
+# --------------------------------------------------------------------------------------
+
+
+@ProcessorStepRegistry.register("umi_derive_state_from_action")
+@dataclass
+class UmiDeriveStateFromActionStep(RelativeEEDeriveStateStep):
+    """Alias of :class:`RelativeEEDeriveStateStep` for v5.0 checkpoints."""
+
+
+@ProcessorStepRegistry.register("umi_relative_actions")
+@dataclass
+class UmiRelativeActionsStep(RelativeEEActionsStep):
+    """Alias of :class:`RelativeEEActionsStep` for v5.0 checkpoints."""
+
+
+@ProcessorStepRegistry.register("umi_relative_state")
+@dataclass
+class UmiRelativeStateStep(RelativeEEStateStep):
+    """Alias of :class:`RelativeEEStateStep` for v5.0 checkpoints."""
+
+
+@ProcessorStepRegistry.register("umi_absolute_actions")
+@dataclass
+class UmiAbsoluteActionsStep(AbsoluteEEActionsStep):
+    """Alias of :class:`AbsoluteEEActionsStep` for v5.0 checkpoints."""

@@ -119,10 +119,25 @@ def _prepare_relative_ee_stats(
     dataset: LeRobotDataset,
     chunk_size: int,
     stats: dict | None = None,
+    state_window: int = 2,
+    identity_rot6d: bool = False,
 ) -> dict:
-    derived_stats = compute_relative_ee_stats(dataset.hf_dataset, chunk_size) if stats is None else stats
+    derived_stats = (
+        compute_relative_ee_stats(
+            dataset.hf_dataset, chunk_size, state_window=state_window, identity_rot6d=identity_rot6d
+        )
+        if stats is None
+        else stats
+    )
     dataset.meta.stats.update(derived_stats)
     return derived_stats
+
+
+def _relative_ee_stats_kwargs(cfg: TrainPipelineConfig) -> dict:
+    return {
+        "state_window": int(getattr(cfg.trainable_config, "state_window", 2)),
+        "identity_rot6d": bool(getattr(cfg.trainable_config, "rot6d_identity_norm", False)),
+    }
 
 
 def make_dataset(
@@ -210,7 +225,7 @@ def make_dataset(
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
     if use_relative_ee and prepare_relative_ee:
-        _prepare_relative_ee_stats(dataset, cfg.trainable_config.chunk_size)
+        _prepare_relative_ee_stats(dataset, cfg.trainable_config.chunk_size, **_relative_ee_stats_kwargs(cfg))
 
     return dataset
 
@@ -294,7 +309,11 @@ def make_train_eval_datasets(
                     ds.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
     if getattr(cfg.trainable_config, "use_relative_ee", False):
-        derived_stats = _prepare_relative_ee_stats(train_dataset, cfg.trainable_config.chunk_size)
-        _prepare_relative_ee_stats(eval_dataset, cfg.trainable_config.chunk_size, derived_stats)
+        derived_stats = _prepare_relative_ee_stats(
+            train_dataset, cfg.trainable_config.chunk_size, **_relative_ee_stats_kwargs(cfg)
+        )
+        _prepare_relative_ee_stats(
+            eval_dataset, cfg.trainable_config.chunk_size, derived_stats, **_relative_ee_stats_kwargs(cfg)
+        )
 
     return train_dataset, eval_dataset
