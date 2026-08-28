@@ -31,6 +31,10 @@ class SmolVLAConfig(PreTrainedConfig):
 
     # Train on fixed-reference relative end-effector action chunks.
     use_relative_ee: bool = False
+    # Force identity normalization stats on the six rot6d dims of every pose so
+    # normalization leaves rotation unchanged (canonical-UMI style). Works under
+    # MEAN_STD as well (mean=0/std=1).
+    rot6d_identity_norm: bool = False
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {

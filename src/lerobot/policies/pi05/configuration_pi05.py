@@ -73,6 +73,10 @@ class PI05Config(PreTrainedConfig):
 
     # Train on fixed-reference relative end-effector action chunks.
     use_relative_ee: bool = False
+    # Force identity normalization stats on the six rot6d dims of every pose so
+    # normalization leaves rotation unchanged (canonical-UMI style). Works under
+    # this policy's QUANTILES normalization (q01=q10=-1, q90=q99=1).
+    rot6d_identity_norm: bool = False
 
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
