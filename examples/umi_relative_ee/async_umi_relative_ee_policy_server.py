@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import gc
 import logging
+import os
 import pickle  # nosec
 import time
 from concurrent import futures
@@ -34,6 +35,7 @@ from lerobot.async_inference.helpers import (
 )
 from lerobot.async_inference.policy_server import PolicyServer
 from lerobot.configs.policies import PreTrainedConfig
+from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 from lerobot.transport import services_pb2, services_pb2_grpc
 from lerobot.utils.constants import ACTION, OBS_STATE
 
@@ -101,7 +103,49 @@ class UmiRelativeEEPolicyServer(PolicyServer):
         # processors so the GPU is empty before from_pretrained allocates again.
         self._free_policy()
 
-        response = super().SendPolicyInstructions(request, context)
+        # Inline of the base SendPolicyInstructions load, made adapter-aware: a
+        # LoRA checkpoint dir has adapter_config.json instead of model.safetensors,
+        # and the base's bare from_pretrained(dir) would silently run base weights.
+        self.device = policy_specs.device
+        self.policy_type = policy_specs.policy_type
+        self.lerobot_features = policy_specs.lerobot_features
+        self.actions_per_chunk = policy_specs.actions_per_chunk
+
+        policy_class = get_policy_class(self.policy_type)
+        start = time.perf_counter()
+        adapter_config_path = os.path.join(policy_specs.pretrained_name_or_path, "adapter_config.json")
+        if os.path.isfile(adapter_config_path):
+            from peft import PeftConfig, PeftModel
+
+            peft_config = PeftConfig.from_pretrained(policy_specs.pretrained_name_or_path)
+            self.logger.info(
+                "Loading LoRA adapter from %s on base %s",
+                policy_specs.pretrained_name_or_path,
+                peft_config.base_model_name_or_path,
+            )
+            policy = policy_class.from_pretrained(
+                pretrained_name_or_path=peft_config.base_model_name_or_path,
+                config=PreTrainedConfig.from_pretrained(policy_specs.pretrained_name_or_path),
+                revision=getattr(peft_config, "revision", None),
+            )
+            self.policy = PeftModel.from_pretrained(policy, policy_specs.pretrained_name_or_path)
+        else:
+            self.policy = policy_class.from_pretrained(policy_specs.pretrained_name_or_path)
+        self.policy.to(self.device)
+
+        device_override = {"device": self.device}
+        self.preprocessor, self.postprocessor = make_pre_post_processors(
+            self.policy.config,
+            pretrained_path=policy_specs.pretrained_name_or_path,
+            preprocessor_overrides={
+                "device_processor": device_override,
+                "rename_observations_processor": {"rename_map": policy_specs.rename_map},
+            },
+            postprocessor_overrides={"device_processor": device_override},
+        )
+        end = time.perf_counter()
+        self.logger.info(f"Time taken to put policy on {self.device}: {end - start:.4f} seconds")
+
         if self.policy is not None:
             self.policy.config.device = str(self.device)
             self.policy.eval()
@@ -113,7 +157,7 @@ class UmiRelativeEEPolicyServer(PolicyServer):
             self.preprocessor.reset()
         if self.postprocessor is not None:
             self.postprocessor.reset()
-        return response
+        return services_pb2.Empty()
 
     def _free_policy(self) -> None:
         """Drop references to the loaded policy/processors and reclaim GPU memory.

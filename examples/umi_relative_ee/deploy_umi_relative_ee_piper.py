@@ -414,10 +414,34 @@ def parse_cameras_config(cameras_str: str | None) -> dict[str, CameraConfig]:
 
 
 def load_policy_and_processors(model_path: str, device: torch.device):
-    """Load any supported policy and its checkpointed relative-EE processors."""
+    """Load any supported policy and its checkpointed relative-EE processors.
+
+    LoRA-adapter checkpoints (``adapter_config.json`` present, no full
+    ``model.safetensors``) load the base model from the adapter config and
+    overlay the trained adapter — a bare ``from_pretrained(model_path)``
+    would silently run the base weights.
+    """
     policy_config = PreTrainedConfig.from_pretrained(model_path)
     policy_class = get_policy_class(policy_config.type)
-    policy = policy_class.from_pretrained(model_path, local_files_only=True)
+
+    adapter_config_path = os.path.join(model_path, "adapter_config.json")
+    if os.path.isfile(adapter_config_path):
+        from peft import PeftConfig, PeftModel
+
+        peft_config = PeftConfig.from_pretrained(model_path)
+        logger.info(
+            "Loading LoRA adapter from %s on base %s",
+            model_path,
+            peft_config.base_model_name_or_path,
+        )
+        policy = policy_class.from_pretrained(
+            pretrained_name_or_path=peft_config.base_model_name_or_path,
+            config=policy_config,
+            revision=getattr(peft_config, "revision", None),
+        )
+        policy = PeftModel.from_pretrained(policy, model_path, config=peft_config)
+    else:
+        policy = policy_class.from_pretrained(model_path, local_files_only=True)
     policy.eval()
     policy.config.device = str(device)
     preprocessor, postprocessor = make_pre_post_processors(
