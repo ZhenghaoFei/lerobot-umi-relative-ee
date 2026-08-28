@@ -36,7 +36,7 @@ uv run examples/umi_relative_ee/train_pi05_lora.py \
   --steps=50000 \
   --save_freq=5000 \
   --log_freq=50 \
-  --eval_freq=0 \
+  --env_eval_freq=0 \
   --output_dir="${OUTPUT_DIR}" \
   --job_name=pi05_lora_umi_relative_ee \
   --wandb.enable=true

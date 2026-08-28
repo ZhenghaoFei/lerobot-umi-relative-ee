@@ -33,7 +33,7 @@ uv run examples/umi_relative_ee/train_umi_relative_ee.py \
   --prefetch_factor=4 \
   --persistent_workers=true \
   --log_freq=200 \
-  --eval_freq=0 \
+  --env_eval_freq=0 \
   --save_checkpoint=true \
   --save_freq="${SAVE_FREQ}" \
   --batch_size=8 \
